@@ -159,10 +159,60 @@ async function applyGameContext(teamA, teamB) {
   $('b2bA').checked = playedOn(yesterday, teamA.displayName);
   $('b2bB').checked = playedOn(yesterday, teamB.displayName);
   if (!game) return 'no ' + teamA.shortDisplayName + '–' + teamB.shortDisplayName + ' game found on ' + date + ' — check home ice';
+  readProbableGoalies(game, teamA, teamB);
   const home = game.competitors.find(function (c) { return c.homeAway === 'home'; });
   if (game.neutralSite) $('homeSide').value = '';
   else if (home) $('homeSide').value = home.team.displayName === teamA.displayName ? 'A' : 'B';
   return 'game found on ' + date;
+}
+
+/* ---------------------------- starting goalies: expected vs. confirmed (ESPN) ---------------------------- */
+// ESPN lists each team's probable starter with a status: "Expected" until the team confirms it
+// (usually after morning skate), then "Confirmed". The notice at the top shows both; the goalie
+// picker is set to that goalie when he's on the roster, so the model rates whoever is starting.
+let probableGoalies = { A: null, B: null };
+function readProbableGoalies(game, teamA, teamB) {
+  ['A', 'B'].forEach(function (side) {
+    const team = side === 'A' ? teamA : teamB;
+    const comp = game.competitors.find(function (c) { return c.team.displayName === team.displayName; });
+    const p = comp && (comp.probables || []).find(function (x) { return x.name === 'probableStartingGoalie'; });
+    probableGoalies[side] = p && p.athlete ? {
+      name: p.athlete.displayName,
+      confirmed: ((p.status && p.status.type) || '').toLowerCase() === 'confirmed',
+      status: (p.status && p.status.name) || 'Expected'
+    } : null;
+    selectProbableGoalie(side);
+  });
+  renderGoalieNotice();
+}
+function lastNameKey(name) { return String(name || '').normalize('NFKD').replace(/[\u0300-\u036f]/g, '').trim().split(/\s+/).pop().toLowerCase(); }
+function selectProbableGoalie(side) {
+  const pg = probableGoalies[side], opts = goalieOptions[side] || [];
+  if (!pg || !opts.length) return;
+  const i = opts.findIndex(function (g) { return lastNameKey(g.name) === lastNameKey(pg.name); });
+  if (i === -1) return;
+  $('goalieSel' + side).value = String(i);
+  applyGoalieChoice(side);
+  recalc();
+}
+function renderGoalieNotice() {
+  const el = $('goalieNotice');
+  const a = probableGoalies.A, b = probableGoalies.B;
+  if (!a && !b) {
+    el.className = 'goalie-notice';
+    el.textContent = 'Starting goalies: not listed yet for this game — check again closer to game time.';
+    return;
+  }
+  const part = function (side) {
+    const g = probableGoalies[side], team = txt(side === 'A' ? 'teamAName' : 'teamBName');
+    return escapeHtml(team) + ': ' + (g ? escapeHtml(g.name) + ' <span class="gs">' + (g.confirmed ? '✔ Confirmed' : '… Expected') + '</span>' : 'not listed');
+  };
+  const both = a && b && a.confirmed && b.confirmed;
+  el.className = 'goalie-notice ' + (both ? 'confirmed' : 'expected');
+  el.innerHTML = (both ? 'Both starting goalies confirmed. ' : 'Not all starting goalies confirmed — wait to bet. ') + part('A') + ' · ' + part('B');
+}
+function goaliesConfirmed() {
+  return !!(probableGoalies.A && probableGoalies.B && probableGoalies.A.confirmed && probableGoalies.B.confirmed);
 }
 
 /* ---------------------------- main fetch orchestration ---------------------------- */
@@ -184,6 +234,8 @@ async function fetchMatchup() {
     applyTeamBadge('B', teamB);
 
     injuryAdjust = { A: null, B: null };
+    probableGoalies = { A: null, B: null };
+    $('goalieNotice').className = 'goalie-notice'; $('goalieNotice').textContent = 'Checking starting goalies…';
     $('recordStatus').textContent = '';
     ['A', 'B'].forEach(function (sd) { $('goalieSv' + sd).value = $('goalieSvMean').value; $('goalieSel' + sd).innerHTML = '<option value="">Loading…</option>'; });
     loadLineups(teamA, teamB); // separate from the stats so a slow lineup never holds up the model
@@ -262,6 +314,7 @@ function fillGoaliePicker(side, lu) {
   const healthy = goalieOptions[side].findIndex(function (g) { return !g.inactive; });
   sel.value = String(healthy === -1 ? 0 : healthy);
   applyGoalieChoice(side);
+  selectProbableGoalie(side);
 }
 function applyGoalieChoice(side) {
   const g = goalieOptions[side][parseInt($('goalieSel' + side).value, 10)];
@@ -410,6 +463,8 @@ function recalc() {
 
   // Net of Kalshi's fee: model vs. what a contract actually costs, so the banner only fires on bets
   // that are still +EV after paying the fee.
+  renderCheatVerdict(nameA, nameB, modelA, modelB, rawA, rawB);
+  renderGoalieScenarios(modelA, rawA, rawB);
   const edgeA = modelA - effectivePrice(rawA), edgeB = modelB - effectivePrice(rawB);
   const threshold = val('edgeThreshold') / 100;
   const kellyFrac = val('kellyFrac'), bankroll = val('bankroll');
@@ -453,6 +508,111 @@ function recalc() {
     lastCalc[key + 'A'] = statValue(key, 'A'); // what the model actually used (injury-adjusted if on)
     lastCalc[key + 'B'] = statValue(key, 'B');
   });
+}
+
+/* ---------------------------- goalie scenarios (display only) ---------------------------- */
+// The model re-run for every pairing of possible starting goalies. Only the two goalie save %
+// inputs change between cells -- they're set, the model is computed exactly as recalc() does it,
+// then put back -- so each cell is "this exact prediction, if these two start".
+function modelProbAWithGoalies(svA, svB) {
+  const inA = $('goalieSvA'), inB = $('goalieSvB'), keepA = inA.value, keepB = inB.value;
+  inA.value = svA; inB.value = svB;
+  try {
+    const w = weights('w', TSI_KEYS), base = {};
+    BASE_KEYS.forEach(function (k) { base[k] = val(k); });
+    const scale = val('scale');
+    return log5(logistic(compositeTSI('A', w, base).total, scale), logistic(compositeTSI('B', w, base).total, scale));
+  } finally {
+    inA.value = keepA; inB.value = keepB;
+  }
+}
+function goalieStatusTag(side, g) {
+  const pg = probableGoalies[side];
+  if (!pg || lastNameKey(pg.name) !== lastNameKey(g.name)) return g.inactive ? '<span class="gs-tag" style="color:var(--neg);">' + escapeHtml(g.injury) + '</span>' : '';
+  return pg.confirmed ? '<span class="gs-tag" style="color:var(--pos);">✔ Confirmed</span>' : '<span class="gs-tag" style="color:var(--neutral);">… Expected</span>';
+}
+function renderGoalieScenarios(modelA, rawA, rawB) {
+  const el = $('goalieScenarios');
+  if (!el) return;
+  const optsA = goalieOptions.A || [], optsB = goalieOptions.B || [];
+  const ga = optsA.filter(function (g) { return g.savePct; }), gb = optsB.filter(function (g) { return g.savePct; });
+  if (!ga.length || !gb.length) { el.innerHTML = '<div class="fetch-status">Fetch a matchup to compare goalie scenarios.</div>'; return; }
+  const nameA = txt('teamAName') || 'Team A', nameB = txt('teamBName') || 'Team B';
+  const selA = optsA[parseInt($('goalieSelA').value, 10)], selB = optsB[parseInt($('goalieSelB').value, 10)];
+  const threshold = val('edgeThreshold') / 100;
+  const hasPrices = rawA > 0 && rawA < 1 && rawB > 0 && rawB < 1;
+  let html = '<div style="overflow-x:auto;"><table class="gs-table"><thead><tr><th class="gs-row">' + escapeHtml(nameA) + ' goalie ↓ &nbsp;/&nbsp; ' + escapeHtml(nameB) + ' goalie →</th>';
+  gb.forEach(function (h) { html += '<th>' + escapeHtml(h.name) + ' <span style="font-weight:400;">(' + (h.savePct * 100).toFixed(1) + ')</span>' + goalieStatusTag('B', h) + '</th>'; });
+  html += '</tr></thead><tbody>';
+  ga.forEach(function (g) {
+    html += '<tr><th class="gs-row">' + escapeHtml(g.name) + ' <span style="font-weight:400;">(' + (g.savePct * 100).toFixed(1) + ')</span>' + goalieStatusTag('A', g) + '</th>';
+    gb.forEach(function (h) {
+      const pA = modelProbAWithGoalies((g.savePct * 100).toFixed(2), (h.savePct * 100).toFixed(2)), pB = 1 - pA;
+      const diff = (pA - modelA) * 100;
+      let value = '';
+      if (hasPrices) {
+        const eA = pA - effectivePrice(rawA), eB = pB - effectivePrice(rawB);
+        if (Math.max(eA, eB) >= threshold) value = '<span class="gs-sub gs-buy">Value: ' + escapeHtml(eA >= eB ? nameA : nameB) + ' +' + (Math.max(eA, eB) * 100).toFixed(1) + '</span>';
+        else value = '<span class="gs-sub">No value at these prices</span>';
+      }
+      const current = g === selA && h === selB;
+      html += '<td class="' + (current ? 'gs-current' : '') + '" data-a="' + optsA.indexOf(g) + '" data-b="' + optsB.indexOf(h) + '" title="Click to use this pairing">' +
+        '<span class="gs-prob">' + (pA * 100).toFixed(1) + '% – ' + (pB * 100).toFixed(1) + '%</span>' +
+        '<span class="gs-sub">' + (current ? 'current pick' : (diff >= 0 ? '+' : '') + diff.toFixed(1) + ' pts for ' + escapeHtml(nameA) + ' vs. current') + '</span>' + value + '</td>';
+    });
+    html += '</tr>';
+  });
+  el.innerHTML = html + '</tbody></table></div><div class="fetch-status" style="margin:8px 0 0;">Left % = ' + escapeHtml(nameA) +
+    ', right % = ' + escapeHtml(nameB) + '. Save % in brackets is the model\'s adjusted figure. "Value" uses your Kalshi prices and the min. edge after fee.</div>';
+}
+document.getElementById('goalieScenarios').addEventListener('click', function (e) {
+  const td = e.target.closest('td[data-a]');
+  if (!td) return;
+  $('goalieSelA').value = td.dataset.a;
+  $('goalieSelB').value = td.dataset.b;
+  applyGoalieChoice('A');
+  applyGoalieChoice('B');
+  recalc();
+});
+
+/* ---------------------------- betting cheat sheet (display only) ---------------------------- */
+// The cheat sheet's rules applied to the matchup on screen: the model's pick must clear a minimum
+// model % for its Kalshi price (about price + 4, more for coin flips), stake by how far it clears.
+// From the 8-season backtest + Kalshi's fee; it reads the model, it doesn't change it.
+function cheatSheetMinModel(priceCents, early) {
+  if (priceCents < 45) return 50;
+  if (priceCents < 50) return 55;
+  if (priceCents < 55) return 58;
+  if (priceCents < 60) return 62;
+  if (priceCents < 65) return early ? 70 : 66;
+  if (priceCents < 70) return 70;
+  return priceCents + 4;
+}
+function renderCheatVerdict(nameA, nameB, modelA, modelB, rawA, rawB) {
+  const el = $('cheatVerdict');
+  if (!el) return;
+  const pickA = modelA >= modelB;
+  const name = pickA ? nameA : nameB, model = 100 * (pickA ? modelA : modelB), price = 100 * (pickA ? rawA : rawB);
+  if (!isFinite(price) || price <= 0 || price >= 100) { el.className = 'cheat-verdict'; el.textContent = 'Enter the Kalshi price to check this game.'; return; }
+  // Early season = before ~20 games a team, roughly through early December.
+  const d = new Date(($('gameDate').value || localIsoDate(new Date())) + 'T12:00:00');
+  const early = d.getMonth() === 9 || d.getMonth() === 10 || (d.getMonth() === 11 && d.getDate() < 5);
+  const min = cheatSheetMinModel(price, early), gap = model - price;
+  const head = name + ' — model ' + model.toFixed(1) + '% vs. price ' + price.toFixed(0) + '¢ (' + (gap >= 0 ? '+' : '') + gap.toFixed(1) + ' pts)';
+  let verdict, why, cls;
+  if (model < min) {
+    cls = 'skip'; verdict = 'SKIP';
+    why = model < 58 && price >= 45 ? 'Coin-flip pick: the model gives under 58%, and those win about 51% all season.'
+      : 'At ' + price.toFixed(0) + '¢ the model needs ' + min + '%+' + (early && price >= 60 && price < 65 ? ' this early in the season' : '') + '.';
+  } else if (gap < 4) {
+    cls = 'skip'; verdict = 'SKIP'; why = 'Model is less than 4 points above the price — the fee eats the edge.';
+  } else {
+    cls = 'bet'; verdict = gap >= 7 ? 'BET $5' : 'BET $3';
+    why = gap >= 7 ? 'Model is 7+ points above the price.' : 'Model is 4–7 points above the price.';
+  }
+  el.className = 'cheat-verdict ' + cls;
+  if (cls === 'bet' && !goaliesConfirmed()) why += ' Starting goalies not confirmed yet — wait for them before betting.';
+  el.innerHTML = escapeHtml(verdict + ': ' + head) + '<span class="why">' + escapeHtml(why) + '</span>';
 }
 
 /* ---------------------------- Trade log ---------------------------- */

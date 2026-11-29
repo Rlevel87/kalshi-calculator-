@@ -368,6 +368,54 @@ def cfb_team_summary(team):
 ESPN_TO_NFLVERSE_TEAM = {'LAR': 'LA', 'WSH': 'WAS'}
 
 
+# League rankings (1 = best) for every stat the team summary returns. "Lower is better" stats --
+# points/yards/EPA allowed, punts, sacks suffered -- rank the smallest number 1st.
+NFL_RANK_KEYS = {
+    'epaDifferential': True, 'pointsFor': True, 'pointsAgainst': False, 'turnoverMargin': True,
+    'offPassingEpa': True, 'defEpaAllowed': False, 'totalYardsDiff': True, 'offRushEpa': True,
+    'offRushYards': True, 'defRushYardsAllowed': False, 'offTotalYards': True, 'defTotalYardsAllowed': False,
+    'defPassYardsAllowed': False, 'offPassingYards': True, 'passingCpoe': True, 'puntAttempts': False,
+    'sacksSuffered': False, 'defQbHits': True,
+}
+
+
+def _nfl_league_ranks(season):
+    """{team: {stat: rank}} for every team with games in `season`, cached with the source data.
+    Ties share the better rank (two teams tied for 5th are both 5, the next is 7)."""
+    cache_key = 'nflranks:' + season
+    cached = _cache.get(cache_key)
+    if cached and (time.time() - cached['fetched_at']) < CACHE_TTL:
+        return cached['data']
+    week_rows = _cached_csv_rows('stats_team_week_' + season, NFLVERSE_STATS_TEAM + '/stats_team_week_' + season + '.csv')
+    teams = sorted({r['team'] for r in week_rows if r.get('season') == season and r.get('team')})
+    summaries = {t: _compute_team_summary(t, season) for t in teams}
+    summaries = {t: s for t, s in summaries.items() if s}
+    ranks = {t: {} for t in summaries}
+    for key, higher_better in NFL_RANK_KEYS.items():
+        vals = {t: s.get(key) for t, s in summaries.items() if s.get(key) is not None}
+        for t, v in vals.items():
+            better = sum(1 for o in vals.values() if (o > v if higher_better else o < v))
+            ranks[t][key] = better + 1
+    data = {'season': season, 'teams': len(summaries), 'ranks': ranks}
+    _cache[cache_key] = {'data': data, 'fetched_at': time.time()}
+    return data
+
+
+@app.route('/api/nfl/team-ranks/<team>')
+def nfl_team_ranks(team):
+    """One team's league rank (1 = best) in each team-summary stat for ?season= (the season the
+    page's stats came from)."""
+    team = ESPN_TO_NFLVERSE_TEAM.get(team.upper(), team.upper())
+    season = request.args.get('season') or _current_nfl_season()
+    try:
+        data = _nfl_league_ranks(season)
+    except requests.RequestException as e:
+        return jsonify({'error': 'nflverse request failed: ' + str(e)}), 502
+    if team not in data['ranks']:
+        return jsonify({'error': 'No ' + season + ' games for ' + team}), 404
+    return jsonify({'team': team, 'season': season, 'teams': data['teams'], 'ranks': data['ranks'][team]})
+
+
 @app.route('/api/nfl/team-summary/<team>')
 def team_summary(team):
     """

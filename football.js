@@ -323,6 +323,38 @@ async function reorderSlotsByUsage(slots, isOffense) {
   return slots;
 }
 
+/* ---------------------------- league ranks (1 = best) next to each stat ---------------------------- */
+// Ranks come from the same nflverse season the stats were fetched from (server ranks all 32
+// teams; "lower is better" stats like yards allowed rank the smallest number 1st). Display only --
+// they go stale if a stat is edited by hand, which is fine: they describe the fetched numbers.
+const RANK_INPUT_TO_SUMMARY = {
+  EpaDiff: 'epaDifferential', PointsFor: 'pointsFor', PointsAgainst: 'pointsAgainst', TurnoverMargin: 'turnoverMargin',
+  OffPassEpa: 'offPassingEpa', DefEpaAllowed: 'defEpaAllowed', YardsDiff: 'totalYardsDiff', OffRushEpa: 'offRushEpa',
+  OffRushYards: 'offRushYards', DefRushYards: 'defRushYardsAllowed', OffTotalYards: 'offTotalYards', DefTotalYards: 'defTotalYardsAllowed',
+  DefPassYards: 'defPassYardsAllowed', OffPassYards: 'offPassingYards', PassingCpoe: 'passingCpoe', PuntAttempts: 'puntAttempts',
+  SacksSuffered: 'sacksSuffered', DefQbHits: 'defQbHits'
+};
+function ordinal(n) { const s = ['th', 'st', 'nd', 'rd'], v = n % 100; return n + (s[(v - 20) % 10] || s[v] || s[0]); }
+function renderRanks(side, data) {
+  Object.keys(RANK_INPUT_TO_SUMMARY).forEach(function (k) {
+    const el = $('rank' + k + side);
+    if (!el) return;
+    const r = data && data.ranks ? data.ranks[RANK_INPUT_TO_SUMMARY[k]] : null;
+    if (!r) { el.textContent = ''; el.className = 'stat-rank'; el.title = ''; return; }
+    const n = data.teams || 32;
+    el.textContent = ordinal(r);
+    el.className = 'stat-rank' + (r <= 8 ? ' top' : (r > n - 8 ? ' bottom' : ''));
+    el.title = ordinal(r) + ' of ' + n + ' in ' + data.season;
+  });
+}
+async function loadRanks(side, abbrev, season) {
+  renderRanks(side, null);
+  if (!abbrev || !season) return;
+  try {
+    renderRanks(side, await fetchJson('/api/nfl/team-ranks/' + encodeURIComponent(abbrev) + '?season=' + encodeURIComponent(season)));
+  } catch (e) { /* ranks are cosmetic -- leave them blank */ }
+}
+
 /* ---------------------------- main fetch orchestration ---------------------------- */
 async function fetchMatchup() {
   const btn = $('fetchBtn');
@@ -351,6 +383,8 @@ async function fetchMatchup() {
     ]);
     applyTeamSummaryToInputs('A', summaryA);
     applyTeamSummaryToInputs('B', summaryB);
+    loadRanks('A', teamA.abbreviation, summaryA && summaryA.season);
+    loadRanks('B', teamB.abbreviation, summaryB && summaryB.season);
 
     status.textContent = 'Fetching depth charts and injuries…';
     const [dcA, dcB, leagueInjuries, rosterInjuriesA, rosterInjuriesB] = await Promise.all([
